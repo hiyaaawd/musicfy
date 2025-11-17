@@ -1,0 +1,11 @@
+{
+  "playlists": [
+    {
+      "name": "Local Files",
+      "id": "local",
+      "is_local": true,
+      "is_custom": false,
+      "tracks": []
+    }
+  ]
+}

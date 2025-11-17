@@ -7,6 +7,10 @@ set -e  # Exit on any error
 
 echo "Building MusicFy v1.2.3..."
 
+echo "installing dependencies..."
+sudo dnf install -y glfw-devel libcurl-devel json-c-devel gcc-c++ make
+
+
 # Create build directory if it doesn't exist
 mkdir -p build
 

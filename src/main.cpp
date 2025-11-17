@@ -16,10 +16,12 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <dirent.h>
 #include <curl/curl.h>
 #include <json-c/json.h>
 #include <vector>
 #include <string>
+#include <algorithm>
 
 // Music player with Spotify integration and local file support
 // Features: Spotify login, playlists, mixed local+Spotify tracks
@@ -60,6 +62,11 @@ static Track current_playing_track;
 static const char* SPOTIFY_CLIENT_ID = "YOUR_CLIENT_ID_HERE";
 static const char* SPOTIFY_CLIENT_SECRET = "YOUR_CLIENT_SECRET_HERE";
 static const char* SPOTIFY_REDIRECT_URI = "http://localhost:8888/callback";
+
+// Supported audio file extensions
+static const std::vector<std::string> AUDIO_EXTENSIONS = {
+    ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".wma"
+};
 
 // Custom playlist management
 static char new_playlist_name[256] = "";
@@ -147,6 +154,16 @@ static void spotify_get_user_playlists() {
         return;
     }
 
+    // Clear existing Spotify playlists but keep local ones
+    auto it = playlists.begin();
+    while (it != playlists.end()) {
+        if (!it->is_local && !it->is_custom) {
+            it = playlists.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     std::string auth_header = "Authorization: Bearer " + spotify_access_token;
     std::string url = "https://api.spotify.com/v1/me/playlists?limit=50";
 
@@ -155,6 +172,8 @@ static void spotify_get_user_playlists() {
         printf("SPOTIFY ERROR: Empty response from playlists API\n");
         return;
     }
+
+    printf("SPOTIFY: Raw response: %s\n", response.c_str());
 
     json_object* root = json_tokener_parse(response.c_str());
     if (!root) {
@@ -169,7 +188,7 @@ static void spotify_get_user_playlists() {
         for (int i = 0; i < n_playlists; i++) {
             json_object* playlist_obj = json_object_array_get_idx(items_array, i);
 
-            json_object* name_obj, *id_obj;
+            json_object* name_obj, *id_obj, *tracks_obj;
             if (json_object_object_get_ex(playlist_obj, "name", &name_obj) &&
                 json_object_object_get_ex(playlist_obj, "id", &id_obj)) {
 
@@ -177,8 +196,28 @@ static void spotify_get_user_playlists() {
                 playlist.name = json_object_get_string(name_obj);
                 playlist.id = json_object_get_string(id_obj);
                 playlist.is_local = false;
+                playlist.is_custom = false;
+
+                // Get track count
+                if (json_object_object_get_ex(playlist_obj, "tracks", &tracks_obj)) {
+                    json_object* total_obj;
+                    if (json_object_object_get_ex(tracks_obj, "total", &total_obj)) {
+                        int track_count = json_object_get_int(total_obj);
+                        printf("SPOTIFY: Playlist '%s' has %d tracks\n", playlist.name.c_str(), track_count);
+                    }
+                }
 
                 playlists.push_back(playlist);
+            }
+        }
+        printf("SPOTIFY: Loaded %d Spotify playlists\n", n_playlists);
+    } else {
+        // Check for error in response
+        json_object* error_obj;
+        if (json_object_object_get_ex(root, "error", &error_obj)) {
+            json_object* message_obj;
+            if (json_object_object_get_ex(error_obj, "message", &message_obj)) {
+                printf("SPOTIFY ERROR: %s\n", json_object_get_string(message_obj));
             }
         }
     }
@@ -260,9 +299,7 @@ static void spotify_get_playlist_tracks(const std::string& playlist_id, Playlist
 
 static bool spotify_authenticate() {
     printf("SPOTIFY AUTH: Attempting to authenticate...\n");
-    // This is a simplified version - in a real app you'd need proper OAuth flow
-    // For now, we'll use a hardcoded token or read from config file
-
+    
     FILE* token_file = fopen("../data/spotify_token.txt", "r");
     if (token_file) {
         printf("SPOTIFY AUTH: Found token file\n");
@@ -270,19 +307,46 @@ static bool spotify_authenticate() {
         if (fgets(token, sizeof(token), token_file)) {
             // Remove newline
             token[strcspn(token, "\n")] = 0;
-            spotify_access_token = std::string(token);
-            spotify_logged_in = true;
-            printf("SPOTIFY AUTH: Successfully loaded token (length: %zu)\n", spotify_access_token.length());
-            fclose(token_file);
-            return true;
+            spotify_access_token = token;
+            
+            // Test the token by making a simple API call
+            std::string auth_header = "Authorization: Bearer " + spotify_access_token;
+            std::string response = make_spotify_request("https://api.spotify.com/v1/me", auth_header);
+            
+            if (!response.empty()) {
+                json_object* root = json_tokener_parse(response.c_str());
+                if (root) {
+                    json_object* error_obj;
+                    if (!json_object_object_get_ex(root, "error", &error_obj)) {
+                        // No error, token is valid
+                        spotify_logged_in = true;
+                        printf("SPOTIFY AUTH: Token validated successfully\n");
+                        json_object_put(root);
+                        fclose(token_file);
+                        return true;
+                    }
+                    json_object_put(root);
+                }
+            }
+            printf("SPOTIFY AUTH: Token invalid or expired\n");
         }
         fclose(token_file);
-    } else {
-        printf("SPOTIFY AUTH ERROR: Could not open spotify_token.txt\n");
     }
 
-    printf("SPOTIFY AUTH: Authentication failed\n");
+    printf("SPOTIFY AUTH: No valid token found\n");
     return false;
+}
+
+// Forward declaration for recursive folder scanning
+static void scan_folder_recursive(const std::string& folder_path, int playlist_idx, int& files_added);
+
+static void spotify_save_token(const std::string& token) {
+    FILE* token_file = fopen("../data/spotify_token.txt", "w");
+    if (token_file) {
+        fprintf(token_file, "%s\n", token.c_str());
+        fclose(token_file);
+        printf("SPOTIFY: Token saved to file\n");
+    }
 }
 
 // Test if current token is still valid
@@ -890,6 +954,117 @@ static void add_local_file_to_playlist(const std::string& filepath) {
     save_all_playlists();
 }
 
+// Check if file is a supported audio format
+static bool is_audio_file(const std::string& filepath) {
+    size_t dot_pos = filepath.find_last_of('.');
+    if (dot_pos == std::string::npos) {
+        return false;
+    }
+    
+    std::string extension = filepath.substr(dot_pos);
+    // Convert to lowercase
+    std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+    
+    for (const auto& ext : AUDIO_EXTENSIONS) {
+        if (extension == ext) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Recursively scan folder for audio files and add to playlist
+static void add_local_folder_to_playlist(const std::string& folder_path) {
+    printf("FOLDER SCAN: Scanning %s for audio files...\n", folder_path.c_str());
+    
+    if (playlists.empty()) {
+        create_local_playlist();
+    }
+
+    // Find local playlist
+    int local_idx = -1;
+    for (size_t i = 0; i < playlists.size(); i++) {
+        if (playlists[i].is_local) {
+            local_idx = i;
+            break;
+        }
+    }
+
+    if (local_idx == -1) {
+        create_local_playlist();
+        local_idx = 0;
+    }
+
+    int files_added = 0;
+    scan_folder_recursive(folder_path, local_idx, files_added);
+    
+    printf("FOLDER SCAN: Added %d audio files to local playlist\n", files_added);
+    save_all_playlists();
+}
+
+// Recursive helper function to scan folders
+static void scan_folder_recursive(const std::string& folder_path, int playlist_idx, int& files_added) {
+    DIR* dir = opendir(folder_path.c_str());
+    if (!dir) {
+        printf("FOLDER SCAN ERROR: Cannot open directory %s\n", folder_path.c_str());
+        return;
+    }
+
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        std::string name = entry->d_name;
+        
+        // Skip . and ..
+        if (name == "." || name == "..") {
+            continue;
+        }
+        
+        std::string full_path = folder_path + "/" + name;
+        
+        struct stat st;
+        if (stat(full_path.c_str(), &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                // Recursively scan subdirectories
+                scan_folder_recursive(full_path, playlist_idx, files_added);
+            } else if (S_ISREG(st.st_mode) && is_audio_file(full_path)) {
+                // Check if file is already in playlist to avoid duplicates
+                bool already_exists = false;
+                for (const auto& track : playlists[playlist_idx].tracks) {
+                    if (track.uri == full_path) {
+                        already_exists = true;
+                        break;
+                    }
+                }
+                
+                if (!already_exists) {
+                    // Add audio file to playlist
+                    Track track;
+                    
+                    // Extract filename without extension for track name
+                    size_t last_slash = full_path.find_last_of('/');
+                    size_t last_dot = full_path.find_last_of('.');
+                    std::string filename = full_path.substr(last_slash + 1, last_dot - last_slash - 1);
+                    
+                    track.name = filename;
+                    track.artist = "Unknown Artist";
+                    track.album = "Unknown Album";
+                    track.uri = full_path;
+                    track.is_local = true;
+                    track.is_spotify = false;
+                    track.duration_ms = get_audio_duration(full_path.c_str()) * 1000;
+                    
+                    playlists[playlist_idx].tracks.push_back(track);
+                    files_added++;
+                    
+                    printf("FOLDER SCAN: Added %s\n", full_path.c_str());
+                }
+            }
+        }
+    }
+    
+    closedir(dir);
+}
+
 // Save all playlists to file
 static void save_all_playlists() {
     printf("PLAYLIST: Saving all playlists...\n");
@@ -1084,8 +1259,10 @@ int main() {
 
     // UI State
     static char local_file_input[1024] = "";
+    static char local_folder_input[1024] = "";
     static char status_msg[512] = "Welcome to musicfy! Login to Spotify or add local files.";
     static bool show_add_file_popup = false;
+    static bool show_add_folder_popup = false;
     static bool show_spotify_login_popup = false;
     static char spotify_token_input[512] = "";
     static int playlist_context_menu = -1;
@@ -1196,6 +1373,14 @@ int main() {
                 show_spotify_login_popup = true;
             }
             ImGui::SameLine();
+            if (ImGui::Button("Clear Spotify Token")) {
+                spotify_access_token = "";
+                spotify_logged_in = false;
+                // Remove token file
+                remove("../data/spotify_token.txt");
+                snprintf(status_msg, sizeof(status_msg), "Spotify token cleared");
+            }
+            ImGui::SameLine();
             ImGui::TextColored(ImVec4(1, 0, 0, 1), "Not logged in - Token expired/invalid");
             ImGui::Text("Get new token from: https://developer.spotify.com/console/get-playlists/");
             if (ImGui::Button("Test Token")) {
@@ -1209,8 +1394,7 @@ int main() {
             ImGui::TextColored(ImVec4(0, 1, 0, 1), "Logged in to Spotify");
             ImGui::SameLine();
             if (ImGui::Button("Refresh Playlists")) {
-                playlists.clear();
-                create_local_playlist();
+                load_all_playlists();
                 spotify_get_user_playlists();
                 snprintf(status_msg, sizeof(status_msg), "Refreshed playlists!");
             }
@@ -1396,6 +1580,10 @@ int main() {
             show_add_file_popup = true;
         }
         ImGui::SameLine();
+        if (ImGui::Button("Add Local Folder")) {
+            show_add_folder_popup = true;
+        }
+        ImGui::SameLine();
         if (ImGui::Button("Create Playlist")) {
             show_create_playlist_popup = true;
         }
@@ -1441,35 +1629,57 @@ int main() {
 
         if (ImGui::BeginPopupModal("Spotify Login", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("To use Spotify integration:");
-            ImGui::Text("1. Go to developer.spotify.com and create an app");
-            ImGui::Text("2. Get your access token using OAuth flow");
-            ImGui::Text("3. Enter it below or save to 'spotify_token.txt'");
+            ImGui::Text("1. Go to: https://developer.spotify.com/console/get-playlists/");
+            ImGui::Text("2. Click 'Get Token' and authorize your app");
+            ImGui::Text("3. Copy the generated access token below");
             ImGui::Spacing();
+            
+            ImGui::Text("Access Token (starts with 'BQA...'):");
+            ImGui::InputText("##token", spotify_token_input, sizeof(spotify_token_input));
 
-            ImGui::InputText("Access Token", spotify_token_input, sizeof(spotify_token_input));
-
-            if (ImGui::Button("Login")) {
+            if (ImGui::Button("Test & Login")) {
                 if (strlen(spotify_token_input) > 0) {
+                    // Test the token first
                     spotify_access_token = std::string(spotify_token_input);
-                    spotify_logged_in = true;
-
-                    // Save token to file
-                    FILE* token_file = fopen("spotify_token.txt", "w");
-                    if (token_file) {
-                        fprintf(token_file, "%s\n", spotify_token_input);
-                        fclose(token_file);
+                    std::string auth_header = "Authorization: Bearer " + spotify_access_token;
+                    std::string response = make_spotify_request("https://api.spotify.com/v1/me", auth_header);
+                    
+                    if (!response.empty()) {
+                        json_object* root = json_tokener_parse(response.c_str());
+                        if (root) {
+                            json_object* error_obj;
+                            if (!json_object_object_get_ex(root, "error", &error_obj)) {
+                                // No error, token is valid
+                                spotify_logged_in = true;
+                                spotify_save_token(spotify_access_token);
+                                spotify_get_user_playlists();
+                                snprintf(status_msg, sizeof(status_msg), "Spotify login successful!");
+                                spotify_token_input[0] = 0;
+                                json_object_put(root);
+                                ImGui::CloseCurrentPopup();
+                            } else {
+                                json_object* msg_obj;
+                                if (json_object_object_get_ex(error_obj, "message", &msg_obj)) {
+                                    snprintf(status_msg, sizeof(status_msg), "Spotify Error: %s", json_object_get_string(msg_obj));
+                                } else {
+                                    snprintf(status_msg, sizeof(status_msg), "Spotify authentication failed!");
+                                }
+                                spotify_logged_in = false;
+                                json_object_put(root);
+                            }
+                        } else {
+                            snprintf(status_msg, sizeof(status_msg), "Invalid response from Spotify API");
+                            spotify_logged_in = false;
+                        }
+                    } else {
+                        snprintf(status_msg, sizeof(status_msg), "Failed to connect to Spotify API");
+                        spotify_logged_in = false;
                     }
-
-                    // Load playlists
-                    spotify_get_user_playlists();
-                    snprintf(status_msg, sizeof(status_msg), "Logged in! Found %zu playlists.", playlists.size());
-
-                    ImGui::CloseCurrentPopup();
                 }
             }
-
             ImGui::SameLine();
             if (ImGui::Button("Cancel")) {
+                spotify_token_input[0] = 0;
                 ImGui::CloseCurrentPopup();
             }
 
@@ -1485,11 +1695,15 @@ int main() {
         if (ImGui::BeginPopupModal("Add Local File", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("Enter path to audio file:");
             ImGui::InputText("##filepath", local_file_input, sizeof(local_file_input));
-
+            
             if (ImGui::Button("Add")) {
                 if (strlen(local_file_input) > 0) {
-                    add_local_file_to_playlist(std::string(local_file_input));
-                    snprintf(status_msg, sizeof(status_msg), "Added %s to local playlist", local_file_input);
+                    if (is_audio_file(std::string(local_file_input))) {
+                        add_local_file_to_playlist(std::string(local_file_input));
+                        snprintf(status_msg, sizeof(status_msg), "Added %s to local playlist", local_file_input);
+                    } else {
+                        snprintf(status_msg, sizeof(status_msg), "File is not a supported audio format!");
+                    }
                     local_file_input[0] = 0;
                     ImGui::CloseCurrentPopup();
                 }
@@ -1498,7 +1712,39 @@ int main() {
             if (ImGui::Button("Cancel")) {
                 ImGui::CloseCurrentPopup();
             }
+            
+            ImGui::EndPopup();
+        }
 
+        // Add local folder popup
+        if (show_add_folder_popup) {
+            ImGui::OpenPopup("Add Local Folder");
+            show_add_folder_popup = false;
+        }
+
+        if (ImGui::BeginPopupModal("Add Local Folder", NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::Text("Enter path to folder containing music:");
+            ImGui::Text("(All audio files in folder and subfolders will be added)");
+            ImGui::InputText("##folderpath", local_folder_input, sizeof(local_folder_input));
+            
+            if (ImGui::Button("Add Folder")) {
+                if (strlen(local_folder_input) > 0) {
+                    struct stat st;
+                    if (stat(local_folder_input, &st) == 0 && S_ISDIR(st.st_mode)) {
+                        add_local_folder_to_playlist(std::string(local_folder_input));
+                        snprintf(status_msg, sizeof(status_msg), "Added all audio files from folder to local playlist");
+                    } else {
+                        snprintf(status_msg, sizeof(status_msg), "Invalid folder path!");
+                    }
+                    local_folder_input[0] = 0;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) {
+                ImGui::CloseCurrentPopup();
+            }
+            
             ImGui::EndPopup();
         }
 
