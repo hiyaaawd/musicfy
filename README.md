@@ -1,6 +1,8 @@
 # MusicFy 🎵
 
 A modern music player with Spotify integration and local file support, built with C++ and ImGui.
+<img width="758" height="834" alt="image" src="https://github.com/user-attachments/assets/0a2888d7-df1f-4164-82e5-210ab2abf570" />
+
 
 ## Features
 
